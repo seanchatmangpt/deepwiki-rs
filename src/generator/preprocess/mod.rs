@@ -137,76 +137,95 @@ async fn generate_directory_dossiers(
     project_structure: &ProjectStructure,
 ) -> Result<Vec<DirectoryDossier>> {
     use crate::generator::preprocess::agents::directory_summary::DirectorySummarizer;
+    use crate::utils::threads::do_parallel_with_limit;
 
-    let summarizer = DirectorySummarizer::new();
     let config = &context.config;
-    let mut dossiers = Vec::new();
     let total_dirs = project_structure.directories.len();
+    let max_parallels = config.llm.max_parallels;
 
+    // Pre-read files on disk (cheap, synchronous) and skip empty directories up front,
+    // so the futures we hand to do_parallel_with_limit are pure-LLM work.
+    let mut per_dir_work = Vec::new();
     for (idx, dir) in project_structure.directories.iter().enumerate() {
-        // Read all files in this directory from disk
         let mut files = read_directory_files(&dir.path, config)?;
-
         if files.is_empty() {
             continue;
         }
-
         // Sort lexicographically for cache-friendly batching
         files.sort_by(|a, b| a.name.cmp(&b.name));
-
-        // Calculate total size
-        let total_size: usize = files.iter().map(|f| f.content.len()).sum();
-
-        if total_size <= MAX_BATCH_SIZE {
-            // Single batch
-            match summarizer
-                .summarize_directory(context, dir, &files, Some((idx + 1, total_dirs)))
-                .await
-            {
-                Ok(dossier) => dossiers.push(dossier),
-                Err(e) => {
-                    eprintln!(
-                        "⚠️  Failed to summarize directory {}: {}, using fallback",
-                        dir.name, e
-                    );
-                    dossiers.push(fallback_dossier(dir));
-                }
-            }
-        } else {
-            // Multiple batches: split by file boundaries, keep lexicographic order within each batch
-            let batches = split_into_batches(&files, MAX_BATCH_SIZE);
-            if batches.len() == 1 {
-                // Edge case: single file exceeds 256KB
-                match summarizer
-                    .summarize_directory(context, dir, &files, Some((idx + 1, total_dirs)))
-                    .await
-                {
-                    Ok(dossier) => dossiers.push(dossier),
-                    Err(e) => {
-                        eprintln!(
-                            "⚠️  Failed to summarize directory {}: {}, using fallback",
-                            dir.name, e
-                        );
-                        dossiers.push(fallback_dossier(dir));
-                    }
-                }
-            } else {
-                match summarizer
-                    .summarize_batch(context, dir, &batches, Some((idx + 1, total_dirs)))
-                    .await
-                {
-                    Ok(dossier) => dossiers.push(dossier),
-                    Err(e) => {
-                        eprintln!(
-                            "⚠️  Failed to summarize directory {} (batch mode): {}, using fallback",
-                            dir.name, e
-                        );
-                        dossiers.push(fallback_dossier(dir));
-                    }
-                }
-            }
-        }
+        per_dir_work.push((idx, dir.clone(), files));
     }
+
+    println!(
+        "🚀 Generating {} directory dossiers, max parallelism: {}",
+        per_dir_work.len(),
+        max_parallels
+    );
+
+    // Build one owned, 'static future per directory (mirrors the do_parallel_with_limit
+    // pattern already used in key_modules_insight.rs / key_modules_insight_editor.rs).
+    let dossier_futures: Vec<_> = per_dir_work
+        .into_iter()
+        .map(|(idx, dir, files)| {
+            let context = context.clone();
+            let summarizer = DirectorySummarizer::new();
+            Box::pin(async move {
+                let total_size: usize = files.iter().map(|f| f.content.len()).sum();
+
+                if total_size <= MAX_BATCH_SIZE {
+                    match summarizer
+                        .summarize_directory(&context, &dir, &files, Some((idx + 1, total_dirs)))
+                        .await
+                    {
+                        Ok(dossier) => dossier,
+                        Err(e) => {
+                            eprintln!(
+                                "⚠️  Failed to summarize directory {}: {}, using fallback",
+                                dir.name, e
+                            );
+                            fallback_dossier(&dir)
+                        }
+                    }
+                } else {
+                    let batches = split_into_batches(&files, MAX_BATCH_SIZE);
+                    if batches.len() == 1 {
+                        // Edge case: single file exceeds 256KB
+                        match summarizer
+                            .summarize_directory(&context, &dir, &files, Some((idx + 1, total_dirs)))
+                            .await
+                        {
+                            Ok(dossier) => dossier,
+                            Err(e) => {
+                                eprintln!(
+                                    "⚠️  Failed to summarize directory {}: {}, using fallback",
+                                    dir.name, e
+                                );
+                                fallback_dossier(&dir)
+                            }
+                        }
+                    } else {
+                        match summarizer
+                            .summarize_batch(&context, &dir, &batches, Some((idx + 1, total_dirs)))
+                            .await
+                        {
+                            Ok(dossier) => dossier,
+                            Err(e) => {
+                                eprintln!(
+                                    "⚠️  Failed to summarize directory {} (batch mode): {}, using fallback",
+                                    dir.name, e
+                                );
+                                fallback_dossier(&dir)
+                            }
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    // do_parallel_with_limit runs futures through join_all, which preserves input
+    // order in the output Vec regardless of completion order.
+    let dossiers = do_parallel_with_limit(dossier_futures, max_parallels).await;
 
     Ok(dossiers)
 }
